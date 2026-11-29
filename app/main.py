@@ -1,17 +1,26 @@
 """rag-platform — API surface.
 
-Week 1 skeleton: the endpoints and the metrics exist and are wired up.
-Ingestion and retrieval land in weeks 1 and 2 respectively.
+What works today: /health, /metrics, and the full metric surface the project is
+about. /ingest and /query are declared and return 501. See the README for an
+honest account of what is and is not built.
+
+The metric definitions in app/metrics.py are the substance of this repository.
+The serving path is not built yet, and this module does not pretend otherwise.
 """
 
-from fastapi import FastAPI, UploadFile, File
-from fastapi.responses import Response
-from pydantic import BaseModel
+from fastapi import FastAPI, File, UploadFile
+from fastapi.responses import JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from pydantic import BaseModel
 
-from app.metrics import EMPTY_RETRIEVAL, QUERY_DURATION
+from app.metrics import EMPTY_RETRIEVAL, QUERY_DURATION  # noqa: F401  (registers all metrics)
 
 app = FastAPI(title="rag-platform", version="0.1.0")
+
+NOT_BUILT = {
+    "/ingest": "chunking, embedding and the pgvector insert are not implemented",
+    "/query": "retrieval, prompt assembly and generation are not implemented",
+}
 
 
 class Query(BaseModel):
@@ -20,34 +29,52 @@ class Query(BaseModel):
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+def health() -> dict[str, object]:
+    """Liveness only. This says the process is up, not that retrieval works."""
+    return {"status": "ok", "serving": False}
 
 
 @app.get("/metrics")
 def metrics() -> Response:
+    """Prometheus exposition.
+
+    Every metric in app/metrics.py is registered and exported from the first
+    scrape, at zero. That is deliberate: a metric that only appears once it has
+    a value is a metric your alert rules cannot reference until the first
+    incident, which is the worst possible moment to discover it is missing.
+    """
     return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
+def _not_built(path: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=501,
+        content={
+            "error": "not_implemented",
+            "endpoint": path,
+            "detail": NOT_BUILT[path],
+            "what_does_work": "GET /health and GET /metrics",
+        },
+    )
+
+
 @app.post("/ingest")
-async def ingest(file: UploadFile = File(...)) -> dict[str, object]:
-    """Chunk, embed and store a document. Week 1."""
-    raise NotImplementedError("week 1: chunking + embeddings + pgvector insert")
+async def ingest(file: UploadFile = File(...)) -> Response:
+    return _not_built("/ingest")
 
 
 @app.post("/query")
-async def query(q: Query) -> dict[str, object]:
-    """Embed the question, retrieve top-k, generate an answer. Week 2.
+async def query(q: Query) -> Response:
+    """Not built. Deliberately records no metrics.
 
-    Every stage times itself separately — knowing the request took 900ms is
-    useless; knowing 700ms of it was generation is actionable.
+    An earlier version of this function wrapped three empty blocks in
+    QUERY_DURATION.labels(stage=...).time(). That timed nothing and wrote a
+    near-zero observation into the latency histogram on every call, so
+    rag_query_duration_seconds_count climbed while no query was ever served.
+
+    In a repository whose whole argument is that the signal everyone watches
+    cannot tell working from broken, shipping a latency metric that reports
+    healthy for work that never happened was the exact failure being argued
+    against. An unbuilt stage records nothing.
     """
-    with QUERY_DURATION.labels(stage="embed").time():
-        pass
-    with QUERY_DURATION.labels(stage="search").time():
-        pass
-    with QUERY_DURATION.labels(stage="generate").time():
-        pass
-
-    EMPTY_RETRIEVAL.inc(0)
-    raise NotImplementedError("week 2: retrieval + prompt assembly + generation")
+    return _not_built("/query")
