@@ -1,100 +1,146 @@
 # rag-platform
 
-A retrieval-augmented generation service built the way you'd run one in production, not the way you'd demo one.
+**A metrics design for RAG serving, with a runnable skeleton. The retrieval path
+is not built.**
 
-Most RAG projects stop at "it returns an answer." This one treats retrieval as a serving system: it exposes
-metrics, it has a cost ceiling, it tells you when quality drifts, and it deploys through the same pipeline
-twice without surprises.
+That sentence is at the top because the rest of this is worth reading only if you
+know what you are looking at. `docker compose up` gets you a service that
+exposes the full metric surface and returns 501 from `/ingest` and `/query`.
 
-Built by [Prashanth Nakka](https://www.linkedin.com/in/prashanthnakka) — 5 years of data platform operations,
-now applied to LLM infrastructure.
+Built by [Prashanth Nakka](https://www.linkedin.com/in/prashanthnakka) — five
+years operating production data platforms, now pointed at LLM infrastructure.
 
----
+## Why it exists
 
-## Why this exists
+Five years on call for data pipelines. The thing that broke was almost never the
+transformation logic. It was a dependency firing early, a schema drifting, a job
+slowing until it missed its window.
 
-I spent five years on call for data pipelines. The thing that broke was almost never the transformation
-logic — it was everything around it: a dependency that fired early, a schema that drifted, a job that got
-slower until it missed its window.
+LLM systems fail the same way, and the usual RAG write-up ignores it. **A
+retrieval service returns 200 whether it found the right chunk or garbage.** HTTP
+status cannot tell working from broken here, and neither can latency. That gap is
+what this repository is about.
 
-LLM systems fail the same way, and most RAG write-ups ignore it entirely. A retrieval service returns 200
-whether it found the right chunk or garbage. That's the gap this project is about.
+So the metrics came first, before the serving path. That ordering is the opinion
+being expressed, not an accident of scheduling.
 
-## What it does
+## The metrics
 
+`app/metrics.py` is the substance. Every one of these is registered and exported
+from the first scrape:
+
+| Metric | What it catches |
+|---|---|
+| `rag_query_duration_seconds{stage}` | Which stage is slow. Knowing a request took 900ms is useless; knowing 700ms of it was generation is actionable. |
+| `rag_retrieval_score` | Histogram of top-1 similarity. A shift in this distribution is the earliest signal retrieval quality moved, and it moves before anyone complains. |
+| `rag_retrieved_chunks_used` | Chunks that cleared the threshold and entered the prompt. Consistently below `top_k` means paying to retrieve context the model discards. |
+| `rag_tokens_total{kind}` | Cost per query, before the invoice. |
+| `rag_empty_retrieval_total` | Queries where nothing crossed the threshold. The silent failure: the endpoint still returns 200 and the model still answers, from nothing. |
+| `rag_ingested_chunks_total` | Chunks written to the store. |
+
+**They export at zero rather than appearing on first use.** A metric that
+materialises only once it has a value is a metric your alert rules cannot
+reference until the first incident, which is the worst possible moment to find
+out it is missing.
+
+## A bug worth keeping in the record
+
+An earlier version of `/query` wrapped three empty blocks:
+
+```python
+with QUERY_DURATION.labels(stage="embed").time():
+    pass
 ```
-  documents ──▶ chunk ──▶ embed ──▶ pgvector
-                                       │
-  query ─────▶ embed ──▶ similarity search ──▶ top-k ──▶ LLM ──▶ answer
-                 │              │                 │
-                 └──────────────┴─────────────────┴──▶ metrics ──▶ Prometheus ──▶ Grafana
-```
 
-A FastAPI service with two endpoints:
+That timed nothing and wrote a near-zero observation into the latency histogram
+on every call. `rag_query_duration_seconds_count` climbed past zero while no
+query had ever been served. The dashboard would have shown a fast, healthy
+service that did not exist.
 
-- `POST /ingest` — chunk, embed and store a document
-- `POST /query` — embed the question, retrieve top-k, generate an answer, return it with its sources
+In a repository whose entire argument is that the signal everyone watches cannot
+tell working from broken, shipping a latency metric that reported healthy for
+work that never happened was the exact failure being argued against. An unbuilt
+stage now records nothing.
 
-Everything in between is instrumented.
+## What is built, and what is not
 
-## Stack, and why
+| | |
+|---|---|
+| `GET /health` | works — liveness only, and it says `"serving": false` |
+| `GET /metrics` | works — full Prometheus exposition |
+| `POST /ingest` | **501.** Chunking, embedding and the pgvector insert are not written |
+| `POST /query` | **501.** Retrieval, prompt assembly and generation are not written |
+| pgvector schema | real — `deploy/initdb.sql`, `vector(384)` with an ivfflat index |
+| Docker Compose | real — pgvector/pg16 with a healthcheck, plus the API container |
+| Grafana dashboard | **not here.** The metric names above are what it would be built from |
+| Kubernetes, Terraform | **not here** |
 
-| Choice | Why this one |
-| --- | --- |
-| **Python + FastAPI** | Async by default, and the metrics middleware is three lines |
-| **pgvector on Postgres** | One container instead of a separate vector database. Postgres is already in every stack I'd deploy into; a dedicated vector store is a second thing to operate for no gain at this size |
-| **sentence-transformers** (local embeddings) | No per-call cost, no rate limits, reproducible. Swappable for a hosted model behind one interface |
-| **Docker Compose** → **Kubernetes** | Compose for the inner loop, k8s because that's where it would actually run |
-| **Prometheus + Grafana** | What I already use. This is the part of the project I actually care about |
-| **Terraform** | Environment creation as code, same as every platform I've built |
-
-## The metrics (the actual point)
-
-Standard RAG demos measure nothing. This exposes:
-
-| Metric | Why it matters |
-| --- | --- |
-| `rag_query_duration_seconds` (by stage: embed / search / generate) | Tells you *which* stage is slow, not just that the request was |
-| `rag_retrieval_score` (histogram of top-1 similarity) | The drift signal. If this distribution shifts, retrieval quality moved before any user complained |
-| `rag_retrieved_chunks_used` | Are you paying to stuff context the model ignores? |
-| `rag_tokens_total` (prompt / completion) | Cost per query, which nobody tracks until the bill arrives |
-| `rag_empty_retrieval_total` | Queries where nothing crossed the similarity threshold — the silent failure mode |
-
-The Grafana dashboard ships in `deploy/grafana/`.
-
-## Plan
-
-| Week | Dates | Goal |
-| --- | --- | --- |
-| 1 | Oct 4–11 | Scope, repo, ingestion: chunking, embeddings, pgvector schema |
-| 2 | Oct 12–18 | Retrieval and the API: `/query`, top-k, prompt assembly, Docker Compose running end to end |
-| 3 | Oct 19–25 | Kubernetes manifests, Prometheus instrumentation, Grafana dashboard, Terraform for the infra |
-| 4 | Oct 26–Nov 1 | Load test, cost write-up, documentation, teardown notes |
+No roadmap table in this README. The previous one carried dates that expired on
+1 November and sat there afterwards claiming work was in progress. A date in a
+README is a promise that rots on a schedule; the table above is checkable
+against the repository at any time.
 
 ## Running it
 
 ```bash
-cp .env.example .env          # set your model + LLM provider key
-docker compose up -d          # postgres/pgvector + the service
-curl -X POST localhost:8000/ingest -F "file=@docs/sample.md"
-curl -X POST localhost:8000/query -H 'Content-Type: application/json' \
-     -d '{"question": "what does the retrieval score metric tell me?"}'
+cp .env.example .env
+docker compose up -d
+
+curl localhost:8000/health
+# {"status":"ok","serving":false}
+
+curl localhost:8000/metrics | grep '^rag_'
+# all six metric families, at zero
+
+curl -s -XPOST localhost:8000/query \
+  -H 'content-type: application/json' -d '{"question":"anything"}'
+# 501 {"error":"not_implemented", ...}
 ```
 
-Metrics at `localhost:8000/metrics`, Grafana at `localhost:3000`.
+The 501 is the honest response. It was a 500 traceback until recently, which is
+what an unhandled `NotImplementedError` gets you.
+
+## Decisions that are real
+
+**pgvector on Postgres, not a dedicated vector store.** Postgres is already in
+every stack I would deploy into. A separate vector database is a second thing to
+operate, back up and upgrade, for no gain at this corpus size. The honest open
+question is where that stops being true, and I do not know the number yet.
+
+**Local embeddings** (`all-MiniLM-L6-v2`, 384 dims). No per-call cost, no rate
+limit, reproducible across runs. Swappable behind one interface.
+
+**Thresholds in config, not code.** `CHUNK_SIZE`, `TOP_K`,
+`SIMILARITY_THRESHOLD` live in `.env.example` because they are the knobs that
+actually get turned, and burying them in source means they get turned by editing
+source.
 
 ## Open questions
 
-Things I expect to get wrong and want to find out:
+Genuinely open, not rhetorical:
 
-- What chunk size actually wins here, and does the answer change by document type?
+- What chunk size wins here, and does the answer change by document type?
 - At what corpus size does pgvector stop being the obvious choice?
-- Does top-1 similarity actually correlate with answer quality, or am I measuring something that feels
-  meaningful and isn't?
-- What's the real cost per query once you count embeddings, storage and generation together?
+- **Does top-1 similarity correlate with answer quality at all**, or is
+  `rag_retrieval_score` measuring something that feels meaningful and is not?
+  That one matters most, because the drift-detection argument rests on it.
+- Real cost per query once embeddings, storage and generation are all counted?
 
-Answers go in `docs/` as I find them.
+Answering the third needs a labeled eval set and the serving path built, which is
+the next real work on this repository.
 
-## Status
+## Related
 
-Week 1. Scoping done, ingestion in progress.
+- [what-changed](https://github.com/prashanthnakka23/what-changed) — root-cause
+  analysis that ranks what changed, not what looks similar
+- [fde-preflight](https://github.com/prashanthnakka23/fde-preflight) — find out
+  what breaks in a customer environment before you promise a date
+- [gpu-truth](https://github.com/prashanthnakka23/gpu-truth) — alerting on GPU
+  metrics that report healthy while the hardware sits idle
+
+Same argument in all four: the signal everyone watches cannot tell working from
+broken. Build the one that can.
+
+## License
+
+MIT
